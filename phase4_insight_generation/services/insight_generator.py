@@ -63,9 +63,16 @@ Return the output in STRICT JSON format like this:
             response_json = generate_json(prompt, schema=QUOTES_SCHEMA, model=self.model, label="quote_selection")
             quotes = response_json.get("quotes", [])
             # Anti-hallucination guard: keep only quotes that appear verbatim in the source reviews
-            source_texts = [r.get("review_text", "") for r in reviews]
-            verbatim = [q for q in quotes if any(q.strip() and q.strip() in t for t in source_texts)]
-            return (verbatim or quotes)[:2]
+            source_texts = [str(r.get("review_text") or "") for r in sample_reviews]
+            verbatim = []
+            for q in quotes:
+                if not isinstance(q, str) or not q.strip():
+                    continue
+                q = q.strip()
+                if q not in verbatim and any(q in t for t in source_texts):
+                    verbatim.append(q)
+            # Fail closed: an empty verified set is better than fabricated evidence.
+            return verbatim[:2]
         except Exception as e:
             print(f"Error extracting quotes for theme {theme_label}: {e}")
             return []
