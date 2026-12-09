@@ -10,16 +10,19 @@ sequence, so every request stays well inside serverless time limits.
 import hmac
 import os
 import time
+import threading
+import hashlib
+from collections import OrderedDict
 from typing import Any, Dict, List, Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from services import gemini_client, pipeline_api
 from services.config_loader import get_config
 from services.gemini_client import LLMError
-from services.store import get_store, summarize
+from services.store import get_store, summarize, RedisStore
 
 app = FastAPI(title="Weekly Review Pulse", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -37,6 +40,59 @@ def require_auth(x_access_key: Optional[str] = Header(default=None)):
     if expected and not (x_access_key and hmac.compare_digest(x_access_key.encode(), expected.encode())):
         raise HTTPException(status_code=401, detail="Access key required.")
 
+
+
+# Public demo budgets: shared Redis when configured; otherwise best-effort per worker.
+# A global budget limits aggregate consumption, even if client identifiers vary.
+_budget_lock = threading.Lock()
+_budget_counters = OrderedDict()
+_BUDGET_LUA = """
+local n = redis.call('INCR', KEYS[1])
+if n == 1 then redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1])) end
+return n
+"""
+
+def _budget_hit(key: str, period: int, limit: int, store) -> None:
+    window = int(time.time()) // period
+    bucket = f"pulse:budget:{key}:{period}:{window}"
+    if isinstance(store, RedisStore):
+        try:
+            count = int(store._cmd("EVAL", _BUDGET_LUA, 1, bucket, period + 5))
+        except Exception:
+            raise HTTPException(status_code=503, detail="Usage limit service unavailable. Try again later.")
+    else:
+        now = time.time()
+        with _budget_lock:
+            for stale in list(_budget_counters):
+                if _budget_counters[stale][1] <= now:
+                    _budget_counters.pop(stale, None)
+            count = _budget_counters.get(bucket, (0, 0))[0] + 1
+            _budget_counters[bucket] = (count, (window + 1) * period + 5)
+            _budget_counters.move_to_end(bucket)
+            while len(_budget_counters) > 4096:
+                _budget_counters.popitem(last=False)
+    if count > limit:
+        raise HTTPException(status_code=429, detail="Demo usage limit reached. Please try later.",
+                            headers={"Retry-After": str(period - int(time.time()) % period)})
+
+def require_demo_budget(request: Request):
+    # Authorized deployments use the same budget; configure limits via env.
+    store = get_store()
+    client = request.client.host if request.client else "unknown"
+    # Do not trust arbitrary caller-supplied forwarding headers.
+    client_key = hashlib.sha256(client.encode()).hexdigest()[:24]
+    per_min = max(1, min(120, int(get_config("DEMO_CALLS_PER_MINUTE") or "12")))
+    per_day = max(1, min(10000, int(get_config("DEMO_CALLS_PER_DAY") or "150")))
+    _budget_hit("client:" + client_key, 60, per_min, store)
+    _budget_hit("global", 86400, per_day, store)
+
+def validate_review_batch(reviews):
+    if len(reviews) > 300 or any(len(str(r.get("review_text") or "")) > 12000 for r in reviews):
+        raise HTTPException(status_code=413, detail="Review batch exceeds demo limits (300 reviews, 12,000 characters each).")
+
+def validate_theme_batch(themes):
+    if len(themes) > 12 or len(str(themes)) > 350000:
+        raise HTTPException(status_code=413, detail="Theme batch exceeds demo limits.")
 
 class LoginBody(BaseModel):
     password: str
@@ -62,6 +118,7 @@ def config():
         "geminiReady": bool(get_config("GEMINI_API_KEY")),
         "authRequired": auth_required(),
         "persistent": get_store().persistent,
+        "rateLimitMode": "shared" if get_store().persistent else "per-instance",
         "defaultRecipient": bool(get_config("EMAIL_TO")),
         "emailConfigured": all(get_config(k) for k in ("SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASSWORD")),
         "models": models,
@@ -120,35 +177,49 @@ class EmailBody(BaseModel):
 
 @app.post("/api/pipeline/collect", dependencies=[Depends(require_auth)])
 def step_collect(body: CollectBody):
-    count = max(50, min(body.count, 1000))
+    if body.source not in ('csv', 'scrape'):
+        raise HTTPException(status_code=400, detail='Unsupported review source.')
+    if len(body.csv or '') > 500000:
+        raise HTTPException(status_code=413, detail='CSV exceeds demo limits.')
+    count = max(50, min(body.count, 300))
     data = guarded(pipeline_api.collect, body.source, count, body.csv)
     return {"reviews": data["result"]}
 
 
 @app.post("/api/pipeline/clean", dependencies=[Depends(require_auth)])
 def step_clean(body: CleanBody):
+    validate_review_batch(body.reviews)
     return guarded(pipeline_api.clean, body.reviews, body.weeks)
 
 
-@app.post("/api/pipeline/analyze", dependencies=[Depends(require_auth)])
+@app.post("/api/pipeline/analyze", dependencies=[Depends(require_auth), Depends(require_demo_budget)])
 def step_analyze(body: AnalyzeBody):
+    validate_review_batch(body.reviews)
     if not body.reviews:
         raise HTTPException(status_code=400, detail="No reviews to analyze.")
     return guarded(pipeline_api.analyze, body.reviews)
 
 
-@app.post("/api/pipeline/insights", dependencies=[Depends(require_auth)])
+@app.post("/api/pipeline/insights", dependencies=[Depends(require_auth), Depends(require_demo_budget)])
 def step_insights(body: InsightsBody):
+    validate_theme_batch(body.themes)
     return guarded(pipeline_api.insights, body.themes)
 
 
-@app.post("/api/pipeline/pulse", dependencies=[Depends(require_auth)])
+@app.post("/api/pipeline/pulse", dependencies=[Depends(require_auth), Depends(require_demo_budget)])
 def step_pulse(body: PulseBody):
+    validate_theme_batch(body.themes)
+    if len(str(body.insights)) > 350000:
+        raise HTTPException(status_code=413, detail='Insights exceed demo limits.')
     return guarded(pipeline_api.pulse, body.themes, body.insights)
 
 
-@app.post("/api/email", dependencies=[Depends(require_auth)])
+@app.post("/api/email", dependencies=[Depends(require_auth), Depends(require_demo_budget)])
 def step_email(body: EmailBody):
+    if body.send and not auth_required():
+        raise HTTPException(status_code=403, detail="Email delivery requires a password-protected deployment.")
+    if len(body.pulse_md) > 40000 or len(body.pulse_txt or "") > 40000:
+        raise HTTPException(status_code=413, detail="Report exceeds demo limits.")
     if body.send and not (body.recipient or get_config("EMAIL_TO")):
         raise HTTPException(status_code=400, detail="Enter a recipient to send.")
     try:
