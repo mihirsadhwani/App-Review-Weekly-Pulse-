@@ -2,7 +2,7 @@ import os
 import json
 from typing import List, Dict, Any
 
-from services.gemini_client import generate_json, SYNTHESIS_MODEL
+from services.gemini_client import generate_json, SYNTHESIS_MODEL, LLMError
 
 QUOTES_SCHEMA = {
     "type": "object",
@@ -78,7 +78,7 @@ Return the output in STRICT JSON format like this:
             return []
 
     def generate_action_ideas(self, themes_with_quotes: List[Dict[str, Any]]) -> List[Dict[str, str]]:
-        themes_context = json.dumps(themes_with_quotes, indent=2)
+        themes_context = json.dumps(themes_with_quotes, ensure_ascii=False, indent=2)
         
         prompt = f"""
 Given the following themes and representative user quotes:
@@ -106,10 +106,39 @@ Return the output in STRICT JSON format like this:
                 prompt, schema=ACTIONS_SCHEMA, model=self.model, temperature=0.2, label="action_generation"
             )
             ideas = response_json.get("action_ideas", [])
-            return ideas[:3]
+            validated = []
+            seen = set()
+            for idea in ideas:
+                if not isinstance(idea, dict):
+                    continue
+                title = str(idea.get("title") or "").strip()
+                rationale = str(idea.get("rationale") or "").strip()
+                if title and rationale and title.casefold() not in seen:
+                    seen.add(title.casefold())
+                    validated.append({"title": title, "rationale": rationale, "source": "ai_synthesis"})
+            if validated:
+                return validated[:3]
         except Exception as e:
-            print(f"Error generating action ideas: {e}")
-            return []
+            print(f"Error generating action ideas: {type(e).__name__}")
+
+        # When synthesis is unavailable, explicitly labelled investigation tasks
+        # preserve useful evidence without pretending AI recommendations succeeded.
+        fallback = []
+        for theme in sorted(themes_with_quotes, key=lambda t: t.get("review_count", 0), reverse=True):
+            label = str(theme.get("label") or "").strip()
+            count = theme.get("review_count", 0)
+            if not label or not count:
+                continue
+            fallback.append({
+                "title": f"Investigate reported feedback: {label}",
+                "rationale": f"{count} reviews assigned to this theme. Validate the issue, affected journey and reproducibility before prioritizing a product change.",
+                "source": "evidence_based_fallback",
+            })
+            if len(fallback) == 3:
+                break
+        if not fallback:
+            raise LLMError("Action synthesis unavailable and no review-backed themes to support a fallback.")
+        return fallback
 
     def generate(self):
         if not os.path.exists(self.input_path):
@@ -120,8 +149,7 @@ Return the output in STRICT JSON format like this:
             
         themes_input = data.get("themes", [])
         if not themes_input:
-            print("No themes found to generate insights.")
-            return
+            raise ValueError("No themes found to generate insights.")
 
         final_themes = []
         
@@ -137,6 +165,8 @@ Return the output in STRICT JSON format like this:
             final_themes.append({
                 "theme_id": theme_id,
                 "label": label,
+                "description": description,
+                "review_count": len(reviews),
                 "quotes": quotes
             })
             
