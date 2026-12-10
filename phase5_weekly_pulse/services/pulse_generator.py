@@ -2,7 +2,7 @@ import os
 import json
 import re
 from datetime import datetime
-from services.gemini_client import generate_with_gemini  # Gemini composition (synthesis model)
+
 
 class PulseGenerator:
     def __init__(self, theme_map_path: str, insights_path: str, output_md_path: str, output_txt_path: str):
@@ -53,75 +53,46 @@ class PulseGenerator:
             
         action_ideas = insights.get("action_ideas", [])
 
-        # Format input for prompt
+        # Format validated upstream evidence deterministically. A second model
+        # must not rewrite verbatim quotes, invent counts, or hide fallback provenance.
         date_str = datetime.now().strftime("%Y-%m-%d")
+
+        def short(value, words):
+            value = " ".join(str(value or "").split())
+            parts = value.split()
+            return " ".join(parts[:words]) + ("…" if len(parts) > words else "")
+
+        def escape(value):
+            return re.sub(r"([\\\x60*_{}\[\]<>])", r"\\\1", str(value))
+
+        lines = [
+            "# Groww Mutual Fund — Weekly Review Pulse",
+            "",
+            f"Week Ending: {date_str}",
+            f"Reviews Analysed: {total_reviews}",
+            "",
+            "## Top Themes",
+            "",
+        ]
+        for theme in sorted(theme_details, key=lambda t: t["count"], reverse=True)[:5]:
+            lines.append(f"**{escape(short(theme['label'], 8))}** — {theme['count']} mentions")
+            quotes = [q for q in theme.get("quotes", []) if isinstance(q, str) and q.strip() and len(q.split()) <= 12 and "\n" not in q]
+            if quotes:
+                lines.append(f'> "{escape(quotes[0])}"')
+            lines.append("")
+        lines.extend(["## Product Action Ideas", ""])
+        for i, idea in enumerate(action_ideas[:3], 1):
+            fallback = idea.get("source") == "evidence_based_fallback"
+            prefix = "[Manual validation] " if fallback else "[Proposed] "
+            # A compact report is a summary; full rationales remain in the insights view.
+            title = short(idea.get("title"), 10)
+            rationale = short(idea.get("rationale"), 15)
+            lines.append(f"{i}. **{prefix}{escape(title)}** — {escape(rationale)}")
+        if not action_ideas:
+            lines.append("No supported action ideas available.")
+        lines.extend(["", "Review evidence and validate proposals before implementation."])
+        md_content = "\n".join(lines)
         
-        prompt = f"""
-Generate a weekly pulse report using the following data.
-
-Date: {date_str}
-Total Reviews Analysed: {total_reviews}
-
-Themes:
-{json.dumps(theme_details, indent=2)}
-
-Action Ideas:
-{json.dumps(action_ideas, indent=2)}
-
-REQUIREMENTS & CONSTRAINTS:
-1. Keep the total word count strictly UNDER 250 words. Do not use emojis.
-2. Ensure up to 5 themes are included.
-3. Do not make up quotes. Use verbatim strings from the provided data.
-4. Generate **3 highly specific product improvement actions** based on the themes and user quotes.
-   Constraints:
-   - Each action must reference the **actual problem from the theme**.
-   - Avoid generic suggestions like "improve performance", "enhance user experience", or "optimize the system".
-   - Each action should propose a **clear product feature, system change, or workflow improvement**.
-   - Each action must include:
-     • Action Title
-     • One-line product rationale explaining how it solves the user problem.
-
-   EXAMPLE OF GOOD ACTION IDEA:
-   Theme: Payment Failure Issues
-   User Quote: "Payment failed but money got deducted"
-   Correct Action Idea: Add a **payment retry and reconciliation system** that automatically retries failed transactions and instantly refunds deducted funds if confirmation fails.
-
-5. Format exactly identically to the template below:
-
-# Groww Mutual Fund — Weekly Review Pulse
-
-Week Ending: {date_str}
-Reviews Analysed: {total_reviews}
-
-## Top Themes
-
-**[Theme Name]** — [count] mentions
-
-> "[exact quote from data]"
-
-(repeat for each theme)
-
-## Product Action Ideas
-
-1. **[Action Title]** — [rationale]
-2. **[Action Title]** — [rationale]
-3. **[Action Title]** — [rationale]
-"""
-
-        md_content = generate_with_gemini(prompt)
-
-        # Validate word count and retry if needed
-        word_count = len(md_content.split())
-        if word_count > 250:
-            shorten_prompt = f"""
-            The following report is {word_count} words. It MUST be under 250 words.
-            Rewrite it to be shorter while keeping exactly the same structure, all themes, and all 3 action ideas.
-            
-            Report:
-            {md_content}
-            """
-            md_content = generate_with_gemini(shorten_prompt)
-
         # Generate txt version
         txt_content = self.strip_markdown(md_content)
 
