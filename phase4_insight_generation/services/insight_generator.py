@@ -2,7 +2,7 @@ import os
 import json
 from typing import List, Dict, Any
 
-from services.gemini_client import generate_json, SYNTHESIS_MODEL, LLMError
+from services.gemini_client import generate_json, SYNTHESIS_MODEL, LLMError, ANALYSIS_MODEL
 
 QUOTES_SCHEMA = {
     "type": "object",
@@ -36,49 +36,18 @@ class InsightGenerator:
         if not reviews:
             return []
             
-        # Select up to 30 reviews to avoid context overload and save tokens
-        sample_reviews = reviews[:30]
-        reviews_text = "\n".join([f'- "{r.get("review_text", "")}"' for r in sample_reviews])
-        
-        prompt = f"""
-You are an expert product analyst.
-Theme: "{theme_label}"
-Description: {theme_description}
-
-Here are some user reviews assigned to this theme:
-{reviews_text}
-
-Task:
-Select 1 to 2 representative verbatim user quotes from the provided reviews that best illustrate this theme.
-Quotes MUST BE COPIED EXACTLY as written. DO NOT paraphrase. DO NOT fabricate.
-Return the output in STRICT JSON format like this:
-{{
-  "quotes": [
-    "exact verbatim quote 1",
-    "exact verbatim quote 2"
-  ]
-}}
-"""
-        try:
-            response_json = generate_json(prompt, schema=QUOTES_SCHEMA, model=self.model, label="quote_selection")
-            quotes = response_json.get("quotes", [])
-            # Anti-hallucination guard: keep only quotes that appear verbatim in the source reviews
-            source_texts = [str(r.get("review_text") or "") for r in sample_reviews]
-            verbatim = []
-            for q in quotes:
-                if not isinstance(q, str) or not q.strip():
-                    continue
-                q = q.strip()
-                if q not in verbatim and any(q in t for t in source_texts):
-                    verbatim.append(q)
-            # Fail closed: an empty verified set is better than fabricated evidence.
-            return verbatim[:2]
-        except Exception as e:
-            print(f"Error extracting quotes for theme {theme_label}: {e}")
-            return []
+        # Deterministic excerpts avoid one remote model call per theme.
+        # Select actual short reviews, not paraphrases or synthetic quotes.
+        samples = []
+        for review in reviews[:30]:
+            text = review.get("review_text")
+            if isinstance(text, str) and text.strip() and text not in samples:
+                samples.append(text)
+        samples.sort(key=lambda text: (not (5 <= len(text.split()) <= 30), abs(len(text.split()) - 14)))
+        return samples[:2]
 
     def generate_action_ideas(self, themes_with_quotes: List[Dict[str, Any]]) -> List[Dict[str, str]]:
-        themes_context = json.dumps(themes_with_quotes, ensure_ascii=False, indent=2)
+        themes_context = json.dumps([{**t, "quotes": [q[:600] for q in t.get("quotes", [])]} for t in themes_with_quotes], ensure_ascii=False, indent=2)
         
         prompt = f"""
 Given the following themes and representative user quotes:
@@ -103,7 +72,7 @@ Return the output in STRICT JSON format like this:
 """
         try:
             response_json = generate_json(
-                prompt, schema=ACTIONS_SCHEMA, model=self.model, temperature=0.2, label="action_generation"
+                prompt, schema=ACTIONS_SCHEMA, model=ANALYSIS_MODEL, temperature=0.2, label="action_generation"
             )
             ideas = response_json.get("action_ideas", [])
             validated = []
@@ -167,7 +136,9 @@ Return the output in STRICT JSON format like this:
                 "label": label,
                 "description": description,
                 "review_count": len(reviews),
-                "quotes": quotes
+                "quotes": quotes,
+                "quote_source": "verbatim_review_selection",
+                "source": t.get("source", "unspecified")
             })
             
         print("Generating action ideas...")
