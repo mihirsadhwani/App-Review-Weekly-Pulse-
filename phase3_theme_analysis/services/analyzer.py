@@ -1,6 +1,7 @@
 import os
 import json
 import random
+import re
 import contextvars
 from concurrent.futures import ThreadPoolExecutor
 from typing import List, Dict, Any
@@ -43,6 +44,51 @@ ASSIGNMENTS_SCHEMA = {
     },
     "required": ["assignments"],
 }
+
+
+# A deliberately conservative, finite taxonomy for an upstream outage.
+# Counts and quotes still come from actual input; this is NOT AI discovery.
+_FALLBACK_TAXONOMY = [
+    ("payments", "Payments and transfers", r"\b(payment|payments|deposit|deposits|withdrawal|withdrawals|transfer|transfers|upi|refund|refunds|bank account)\b"),
+    ("identity", "Account verification and access", r"\b(kyc|verification|verify|verified|identity|document|documents|login|log in|otp|password|sign in)\b"),
+    ("trading", "Orders and trading", r"\b(order|orders|trade|trading|buy|sell|execution|brokerage|stock|stocks)\b"),
+    ("portfolio", "Portfolio and fund research", r"\b(portfolio|holdings|mutual fund|fund research|sip|investment|investments|returns)\b"),
+    ("navigation", "Navigation and app usability", r"\b(navigation|navigate|layout|interface|design|usability|easy to use|difficult to use|user friendly)\b"),
+    ("reliability", "App reliability and speed", r"\b(crash|crashes|crashing|slow|lag|loading|freeze|freezes|hang|bug|bugs|performance|server|update)\b"),
+    ("support", "Customer support", r"\b(support|helpdesk|helpline|customer service|ticket|complaint|response from)\b"),
+]
+
+
+def rule_based_themes(reviews):
+    """Group each review once, retaining an explicit unmatched bucket."""
+    buckets = {}
+    for review in reviews:
+        text = str(review.get("review_text") or "").casefold()
+        hits = [(key, label, len(re.findall(pattern, text))) for key, label, pattern in _FALLBACK_TAXONOMY]
+        key, label, count = max(hits, key=lambda x: x[2])
+        if not count:
+            key, label = "unclassified", "Unclassified feedback"
+        buckets.setdefault((key, label), []).append(review)
+
+    ranked = sorted(buckets.items(), key=lambda item: -len(item[1]))
+    # Keep up to five groups, with the remainder visibly marked for manual review.
+    if len(ranked) > 5:
+        keep = [item for item in ranked if item[0][0] != "unclassified"][:4]
+        retained = {item[0] for item in keep}
+        rest = [review for group, entries in ranked if group not in retained for review in entries]
+        ranked = keep + [(("unclassified", "Other / manual review"), rest)]
+    return [
+        {
+            "theme_id": "fallback_" + key,
+            "label": label + " (rule-based)",
+            "description": "Keyword-based grouping; AI analysis unavailable or incomplete. Review manually before prioritising.",
+            "review_count": len(entries),
+            "reviews": entries,
+            "source": "rule_based_fallback",
+        }
+        for (key, label), entries in ranked if entries
+    ]
+
 
 class ThemeAnalyzer:
     def __init__(self, input_path: str, output_path: str):
@@ -167,35 +213,36 @@ Reviews to classify:
             
         all_reviews = data.get("reviews", [])
         if not all_reviews:
-            print("No reviews found to analyze.")
-            return
+            raise ValueError("No reviews found to analyze.")
             
-        # 1. Theme Discovery
-        sample_size = min(150, len(all_reviews))
-        sample_reviews = self._get_balanced_sample(all_reviews, sample_size=sample_size)
-        
-        print(f"Discovering themes from a sample of {len(sample_reviews)} reviews...")
-        themes = self.discover_themes(sample_reviews)
-        
-        # 2. Theme Classification
-        print(f"Classifying {len(all_reviews)} reviews into {len(themes)} themes...")
-        assignments = self.classify_reviews(all_reviews, themes)
-        
-        # 3. Grouping
-        grouped_themes = []
-        for theme in themes:
-            theme_id = theme.get("theme_id")
-            # Find all reviews assigned to this theme
-            assigned_reviews = [r for r in all_reviews if assignments.get(r.get("reviewId")) == theme_id]
-            
-            grouped_themes.append({
-                "theme_id": theme_id,
-                "label": theme.get("label"),
-                "description": theme.get("description"),
-                "review_count": len(assigned_reviews),
-                "reviews": assigned_reviews
-            })
-            
+        # Use AI only if all reviews have a valid assignment. Partial failures
+        # must not quietly disappear from the report denominator.
+        try:
+            sample_reviews = self._get_balanced_sample(all_reviews, sample_size=min(150, len(all_reviews)))
+            themes = self.discover_themes(sample_reviews)
+            if not isinstance(themes, list):
+                raise ValueError("Invalid theme list")
+            themes = [t for t in themes if isinstance(t, dict) and t.get("theme_id") and t.get("label")]
+            theme_ids = {t["theme_id"] for t in themes}
+            if not themes or len(theme_ids) != len(themes):
+                raise ValueError("Empty or duplicate theme identifiers")
+            assignments = self.classify_reviews(all_reviews, themes)
+            if any(assignments.get(r.get("reviewId")) not in theme_ids for r in all_reviews):
+                raise ValueError("Incomplete review classification")
+            grouped_themes = []
+            for theme in themes:
+                assigned = [r for r in all_reviews if assignments.get(r.get("reviewId")) == theme["theme_id"]]
+                if assigned:
+                    grouped_themes.append({
+                        "theme_id": theme["theme_id"], "label": theme["label"],
+                        "description": theme.get("description", ""),
+                        "review_count": len(assigned), "reviews": assigned,
+                        "source": "ai_classification",
+                    })
+        except Exception as e:
+            print(f"AI theme analysis unavailable or incomplete ({type(e).__name__}); using rule-based grouping.")
+            grouped_themes = rule_based_themes(all_reviews)
+
         output_data = {
             "theme_count": len(grouped_themes),
             "themes": grouped_themes
